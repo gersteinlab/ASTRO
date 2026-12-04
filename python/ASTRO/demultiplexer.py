@@ -9,6 +9,40 @@ import sys
 import tempfile
 from collections import defaultdict, Counter
 import logging
+import shutil
+from contextlib import contextmanager
+from types import SimpleNamespace
+from xopen import xopen
+
+
+def _fastq_open(path, mode="rt"):
+    """Lossless level-1 gzip for internal FASTQs; preserve legacy text paths."""
+    compressed = str(path).endswith((".gz", ".gz0"))
+    return xopen(path, mode, compresslevel=1, threads=0,
+                 format="gz" if compressed else None)
+
+
+@contextmanager
+def _temporary_fastq(temp_dir, prefix):
+    fd, path = tempfile.mkstemp(dir=temp_dir, prefix=prefix, suffix=".fastq.gz")
+    os.close(fd)
+    with _fastq_open(path, "wt") as handle:
+        yield SimpleNamespace(name=path, write=handle.write)
+
+
+def _concatenate_fastqs(paths, destination):
+    """Concatenate gzip members without decoding/recompressing their contents."""
+    compressed = str(destination).endswith((".gz", ".gz0"))
+    if compressed and paths:
+        with open(destination, "wb") as output:
+            for path in paths:
+                with open(path, "rb") as source:
+                    shutil.copyfileobj(source, output, 1024 * 1024)
+    else:
+        with _fastq_open(destination, "wb") as output:
+            for path in paths:
+                with _fastq_open(path, "rb") as source:
+                    shutil.copyfileobj(source, output, 1024 * 1024)
 
 
 def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
@@ -42,29 +76,45 @@ def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
                 break
             yield title_line[1:], seq_string, qual_string
 
-    def cutfastq(filein, forward, length):
-        with (
-            gzip.open(filein, "rt") if filein.endswith(".gz") else open(filein, "rt")
-        ) as in_handle:
-            with open(filein + ".temp", "w") as out_handle:
-                for title, seq, qual in simple_fastq_iterator(in_handle):
-                    if forward:
-                        new_seq = seq[0:length]
-                        new_qual = qual[0:length]
+    def cutadapt_extract(adapter, forward, length, outputfile):
+        # Cutadapt emits precisely the same reads. Slice its output directly,
+        # avoiding a full-length intermediate FASTQ and a second gzip pass.
+        command = ["cutadapt", "-Z", "-j", threadnum,
+                   "-g" if forward else "-a", adapter,
+                   "-e", "0.25", "-o", "-", remainfa]
+        with tempfile.TemporaryFile(mode="w+t") as log:
+            process = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                       stderr=log, text=True)
+            try:
+                with _fastq_open(outputfile, "wt") as out_handle:
+                    for title, seq, qual in simple_fastq_iterator(process.stdout):
+                        if forward:
+                            new_seq = seq[0:length]
+                            new_qual = qual[0:length]
+                        else:
+                            new_seq = seq[-length : len(seq)]
+                            new_qual = qual[-length : len(qual)]
                         out_handle.write(
                             "@%s\n%s\n+\n%s\n" % (title, new_seq, new_qual)
                         )
-                    else:
-                        new_seq = seq[-length : len(seq)]
-                        new_qual = qual[-length : len(qual)]
-                        out_handle.write(
-                            "@%s\n%s\n+\n%s\n" % (title, new_seq, new_qual)
-                        )
-        os.remove(filein)
-        os.rename(filein+'.temp', filein)
+                process.stdout.close()
+                returncode = process.wait()
+                log.seek(0)
+                report = log.read()
+                logging.info("\n%s", report)
+                if returncode:
+                    raise subprocess.CalledProcessError(returncode, command,
+                                                        stderr=report)
+            except BaseException:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                raise
+            finally:
+                process.stdout.close()
     def cutfastq_abs(srcfile, outfile, startpos, length):
-        with (gzip.open(srcfile, "rt") if srcfile.endswith('.gz') else open(srcfile, "rt")) as in_handle:
-            with open(outfile, "w") as out_handle:
+        with _fastq_open(srcfile, "rt") as in_handle:
+            with _fastq_open(outfile, "wt") as out_handle:
                 for title, seq, qual in simple_fastq_iterator(in_handle):
                     s = int(startpos); k = int(length); e = s + k
                     if s >= len(seq):
@@ -76,11 +126,11 @@ def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
                     out_handle.write(f"@{title}\n{new_seq}\n+\n{new_qual}\n")
     def combineFqs(outputfile,fqs):
         iterators0 = [
-            gzip.open(file_path, "rt") if file_path.endswith(".gz") else open(file_path)
+            _fastq_open(file_path, "rt")
             for file_path in fqs
         ]
         iterators = [simple_fastq_iterator(file) for file in iterators0]
-        with open(outputfile, "w") as out_handle:
+        with _fastq_open(outputfile, "wt") as out_handle:
             for entries in zip(*iterators):
                 newseq = ""
                 newqual = ""
@@ -94,15 +144,17 @@ def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
                         print(title)
                         exit("Error: fastqs have different read name")
                 out_handle.write("@%s\n%s\n+\n%s\n" % (title, newseq, newqual))
+        for handle in iterators0:
+            handle.close()
 
-    customsetting = "-j " + threadnum
+    customsetting = "-Z -j " + threadnum
     array4barcodes = re.split(":", barcodestr)
 
     ii = 0
     linkfqs = []
     for stri in array4barcodes:
         array4input = re.split('_', stri)
-        tempout = outputfile + '.temp' + str(ii)
+        tempout = outputfile + '.temp' + str(ii) + '.gz'
         if len(array4input) == 2:
             if re.fullmatch(r'\d+', array4input[0]) and re.fullmatch(r'\d+', array4input[1]):
                 cutfastq_abs(remainfa, tempout, int(array4input[0])-1, int(array4input[1]))
@@ -110,17 +162,11 @@ def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
 
             # original behaviors kept: N_ADAPTER or ADAPTER_N
             elif re.fullmatch(r'\d+', array4input[0]):
-                outputcommand = ['cutadapt'] + [customsetting] + ['-a'] + [array4input[1]] + ['-e'] + ['0.25'] + ['-o'] + [tempout] + [remainfa]
-                result4out = subprocess.run(' '.join(outputcommand), shell=True, text=True, capture_output=True, check=True)
-                logging.info("\n%s", result4out.stdout)
-                cutfastq(tempout, False, int(array4input[0]))
+                cutadapt_extract(array4input[1], False, int(array4input[0]), tempout)
                 linkfqs.append(tempout)
 
             elif re.fullmatch(r'\d+', array4input[1]):
-                outputcommand = ['cutadapt'] + [customsetting] + ['-g'] + [array4input[0]] + ['-e'] + ['0.25'] + ['-o'] + [tempout] + [remainfa]
-                result4out = subprocess.run(' '.join(outputcommand), shell=True, text=True, capture_output=True, check=True)
-                logging.info("\n%s", result4out.stdout)
-                cutfastq(tempout, True, int(array4input[1]))
+                cutadapt_extract(array4input[0], True, int(array4input[1]), tempout)
                 linkfqs.append(tempout)
 
             else:
@@ -152,17 +198,16 @@ def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
             os.remove(fqi)
     else:
         if len(linkfqs) == 1:
-            os.rename(linkfqs[0], outputfile)
+            if str(outputfile).endswith('.gz'):
+                os.rename(linkfqs[0], outputfile)
+            else:
+                with _fastq_open(linkfqs[0], 'rb') as source, open(outputfile, 'wb') as dest:
+                    shutil.copyfileobj(source, dest, 1024*1024)
+                os.remove(linkfqs[0])
 
 
 def merge_chunk_to_tempfile(chunk_index, linesA, linesB, linesC, temp_dir):
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        delete=False,
-        dir=temp_dir,
-        prefix=f"chunk_{chunk_index}_",
-        suffix=".fastq",
-    ) as tf:
+    with _temporary_fastq(temp_dir, f"chunk_{chunk_index}_") as tf:
         ii = 0
         for i in range(0, len(linesA), 4):
             a1 = linesA[i].rstrip("\n")  # @readA
@@ -222,7 +267,7 @@ def parse4barcodeposition(barcodeposition):
     return startpos, endpos
 def merge_chunk_to_tempfile_to2files(chunk_index, linesA, linesB, linesC, temp_dir, barcodepositionvector, barcodelengthmin, barcodelengthmax, barcode_dict):
         
-        with tempfile.NamedTemporaryFile(mode='w', delete=False, dir=temp_dir, prefix=f"chunk_{chunk_index}_", suffix=".fastq") as tf, tempfile.NamedTemporaryFile(mode='w', delete=False, dir=temp_dir, prefix=f"chunk_{chunk_index}_", suffix=".fastq") as tf2:
+        with _temporary_fastq(temp_dir, f"chunk_{chunk_index}_") as tf, _temporary_fastq(temp_dir, f"chunk_{chunk_index}_") as tf2:
             ii = 0
             for i in range(0, len(linesA), 4):
                 a1 = linesA[i].rstrip('\n')   # @readA
@@ -309,7 +354,7 @@ def Fqs2_1fq(fa, fb, fc, out, nproc, chunk_size, temp_dir, barcodeposition='NA',
         
         if barcodeposition == 'NA':
             temp_files = []   
-            with open(fa, 'r') as fA, open(fb, 'r') as fB, open(fc, 'r') as fC:
+            with _fastq_open(fa, 'rt') as fA, _fastq_open(fb, 'rt') as fB, _fastq_open(fc, 'rt') as fC:
                 async_results = []
                 for (chunk_index, linesA, linesB, linesC) in read_in_chunks(
                     fA, fB, fC, chunk_num_reads=chunk_size
@@ -334,7 +379,7 @@ def Fqs2_1fq(fa, fb, fc, out, nproc, chunk_size, temp_dir, barcodeposition='NA',
             temp_files = []
             temp_files_final = []
             barcodeposition = parse4barcodeposition(barcodeposition)
-            with open(fa, 'r') as fA, open(fb, 'r') as fB, open(fc, 'r') as fC:
+            with _fastq_open(fa, 'rt') as fA, _fastq_open(fb, 'rt') as fB, _fastq_open(fc, 'rt') as fC:
                 async_results = []
                 for (chunk_index, linesA, linesB, linesC) in read_in_chunks(fA, fB, fC, chunk_num_reads=chunk_size):
                     res = pool.apply_async(merge_chunk_to_tempfile_to2files, (chunk_index, linesA, linesB, linesC, temp_dir, barcodeposition, barcodelengthmin, barcodelengthmax, barcode_dict))
@@ -349,11 +394,7 @@ def Fqs2_1fq(fa, fb, fc, out, nproc, chunk_size, temp_dir, barcodeposition='NA',
             pool.join()
 
             # write direct-get records and remove related temp files
-            with open(out+'0', 'w') as fw:
-               for tf in temp_files_final:
-                    with open(tf, 'r') as f:
-                        for line in f:
-                            fw.write(line)
+            _concatenate_fastqs(temp_files_final, out+'0')
         
             for tf in temp_files_final:
                 try:
@@ -362,11 +403,7 @@ def Fqs2_1fq(fa, fb, fc, out, nproc, chunk_size, temp_dir, barcodeposition='NA',
                     sys.stderr.write(f"Warning: Could not remove temp file {tf}: {e}\n")
         
         # write reference-mapped records and remove related temp files
-        with open(out, 'w') as fw:
-            for tf in temp_files:
-                with open(tf, 'r') as f:
-                    for line in f:
-                        fw.write(line)
+        _concatenate_fastqs(temp_files, out)
 
         for tf in temp_files:
             try:
@@ -644,13 +681,14 @@ def demultiplexing(
     """
     
     os.makedirs(os.path.join(outputfolder, 'temps'), exist_ok=True)
-    CleanFq1 = os.path.join(outputfolder, "temps/CleanFq1.fq")
-    CleanFq2 = os.path.join(outputfolder, "temps/CleanFq2.fq")
+    CleanFq1 = read1
+    CleanFq2 = os.path.join(outputfolder, "temps/CleanFq2.fq.gz")
     CombineFq = os.path.join(outputfolder, "combine.fq")
+    QueryFq = os.path.join(outputfolder, "temps/barcode_queries.fq.gz")
     barcode_db_fa = os.path.join(outputfolder, "temps/barcode_xy.fasta")
     barcode_db_path = os.path.join(outputfolder, "temps/barcode_db")
-    index_fq = os.path.join(outputfolder, "temps/index.fastq")
-    UMI_fq = os.path.join(outputfolder, "temps/UMI.fastq")
+    index_fq = os.path.join(outputfolder, "temps/index.fastq.gz")
+    UMI_fq = os.path.join(outputfolder, "temps/UMI.fastq.gz")
     temps_path = os.path.join(outputfolder, "temps/")
 
     for h in logging.root.handlers[:]:
@@ -669,41 +707,15 @@ def demultiplexing(
         prefixread1 = PrimerStructure.split('_', 1)[0]
         suffixread1 = PrimerStructure.rsplit('_', 1)[-1]
         result4out = subprocess.run([
-            "cutadapt", "-e", "0.25",
+            "cutadapt", "-Z", "-e", "0.25",
             "-a", suffixread1, "--times", "4",
             "-g", prefixread1,
             "-j", threadnum,
-            "-o", CleanFq2, "-p", CleanFq1,
+            "-o", CleanFq2, "-p", os.devnull,
             read2, read1], text=True, capture_output=True, check=True)
         logging.info("cutadapt for mRNA read log:\n%s", result4out.stdout)
     else:
-        def decompress_one(src, dst):
-            if not os.path.exists(str(src)):
-                return
-            tmp = dst + ".tmp"
-            from shutil import which
-            if which("pigz"):
-                with open(tmp, "wb") as out:
-                    subprocess.run(["pigz", "-d", "-p", str(threadnum), "-c", str(src)], check=True, stdout=out)
-            elif which("bgzip"):
-                with open(tmp, "wb") as out:
-                    subprocess.run(["bgzip", "-d", "-@", str(threadnum), "-c", str(src)], check=True, stdout=out)
-            else:
-                with gzip.open(src, "rb") as f_in, open(tmp, "wb") as f_out:
-                    shutil.copyfileobj(f_in, f_out)
-            os.replace(tmp, dst)   
-            os.remove(src)
-        def is_gzip(path):
-            with open(path, "rb") as f:
-                return f.read(2) == b"\x1f\x8b"
-        if is_gzip(read1):
-            decompress_one(read1, CleanFq1)
-        else:
-            CleanFq1 = read1
-        if is_gzip(read2):
-            decompress_one(read2, CleanFq2)
-        else:
-            CleanFq2 = read2
+        CleanFq2 = read2
 
     logging.info("cutadapt for UMI log:\n")
     singleCutadapt(StructureUMI,UMI_fq,CleanFq1,threadnum)
@@ -721,7 +733,11 @@ def demultiplexing(
           barcode_dict[sequence] = header
     
 
-    Fqs2_1fq(index_fq,CleanFq2,UMI_fq,CombineFq,16,1000000,temps_path,barcodeposition,barcodelengthrange,barcode_dict)
+    Fqs2_1fq(index_fq,CleanFq2,UMI_fq,QueryFq,16,1000000,temps_path,barcodeposition,barcodelengthrange,barcode_dict)
+    os.remove(index_fq)
+    os.remove(UMI_fq)
+    if PrimerStructure != "NA":
+        os.remove(CleanFq2)
     result4out = subprocess.run([ "STAR", "--runMode", "genomeGenerate", "--runThreadN", threadnum, "--genomeDir", barcode_db_path, "--genomeFastaFiles", barcode_db_fa, "--genomeSAindexNbases", "7" ,"--limitGenomeGenerateRAM", "60000000000"], text=True, capture_output=True, check=True)
     logging.info("STAR genomeGenerate for barcode reference:\n%s", result4out.stdout)
 
@@ -734,7 +750,8 @@ def demultiplexing(
     "STAR",
     "--runThreadN", threadnum,
     "--genomeDir", barcode_db_path,
-    "--readFilesIn", CombineFq,
+    "--readFilesIn", QueryFq,
+    "--readFilesCommand", "gzip", "-dc",
     "--readNameSeparator", "space",
     "--outFileNamePrefix", os.path.join(outputfolder, "temps/barcodeMapping/temp"),
     "--outSAMtype", "SAM",
@@ -759,14 +776,15 @@ def demultiplexing(
     
     #filter_sam(os.path.join(outputfolder, "temps/barcodeMapping/tempAligned.out.sam"), CombineFq, int(threadnum), 1000000)
 
-    if os.path.isfile(CombineFq + '0'):
+    os.remove(QueryFq)
+    if os.path.isfile(QueryFq + '0'):
         import shutil
         tmp_file = CombineFq + ".tmp"
-        with open(tmp_file, 'wb') as out, open(CombineFq, 'rb') as f1, open(CombineFq + '0', 'rb') as f2:
+        with open(tmp_file, 'wb') as out, open(CombineFq, 'rb') as f1, _fastq_open(QueryFq + '0', 'rb') as f2:
             shutil.copyfileobj(f1, out)
             shutil.copyfileobj(f2, out)
         os.replace(tmp_file, CombineFq)
-        os.remove(CombineFq + '0') 
+        os.remove(QueryFq + '0')
     
     with open(os.path.join(outputfolder, "temps/barcodeMapping/tempLog.final.out"), "r") as f:
         content4log = f.read()
@@ -777,6 +795,9 @@ def demultiplexing(
         file_path = os.path.join(barcode_mapping_dir, file_name)
         if os.path.isfile(file_path):
             os.remove(file_path)  
+        elif file_name == "temp_STARtmp" and os.path.isdir(file_path):
+            import shutil
+            shutil.rmtree(file_path)
     os.rmdir(barcode_mapping_dir)
     
     logging.info(f"demultiplexing step ends\n")
