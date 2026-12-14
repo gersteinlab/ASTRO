@@ -12,14 +12,17 @@ import logging
 import shutil
 from contextlib import contextmanager
 from types import SimpleNamespace
-from xopen import xopen
 
 
 def _fastq_open(path, mode="rt"):
     """Lossless level-1 gzip for internal FASTQs; preserve legacy text paths."""
     compressed = str(path).endswith((".gz", ".gz0"))
-    return xopen(path, mode, compresslevel=1, threads=0,
-                 format="gz" if compressed else None)
+    if not compressed and "r" in mode:
+        with open(path, "rb") as handle:
+            compressed = handle.read(2) == b"\x1f\x8b"
+    if compressed:
+        return gzip.open(path, mode, compresslevel=1)
+    return open(path, mode)
 
 
 @contextmanager
