@@ -7,6 +7,8 @@ import subprocess
 import multiprocessing as mp
 import tempfile
 import logging
+import json
+from pathlib import Path
 
 
 def star_align(
@@ -427,7 +429,8 @@ def collate_bam(input_bam, output_bam, threads=1):
     logging.info("[samtools_collate] Done.")
 
 
-def genomemapping(starref, gtffile, threadnum, options, outputfolder, STARparamfile='NA'):
+def genomemapping(starref, gtffile, threadnum, options, outputfolder, STARparamfile='NA',
+                  *, read_files_in=None, align_only=False):
     """
     Perform genome mapping using STAR aligner and optional duplicate removal.
 
@@ -447,9 +450,11 @@ def genomemapping(starref, gtffile, threadnum, options, outputfolder, STARparamf
         outputfolder (str): Output directory path
         STARparamfile (str, optional): Path to file with custom STAR parameters.
                                      Defaults to "NA" (use default parameters).
+        read_files_in (str, optional): Existing combined FASTQ for a Step 2 rerun.
+        align_only (bool): Stop after STAR when the filtered BAM is already available.
 
     Returns:
-        None: Creates aligned BAM files and logs in the output directory
+        str: Path to the filtered BAM, or the original STAR BAM for align_only.
 
     Creates:
         - STAR/: Directory with STAR alignment outputs
@@ -565,15 +570,24 @@ def genomemapping(starref, gtffile, threadnum, options, outputfolder, STARparamf
             for line in lines:
                 extra_star_params.extend(line.split())
 
+        if read_files_in:
+            if "--outSAMunmapped" in extra_star_params:
+                extra_star_params[extra_star_params.index("--outSAMunmapped") + 1] = "Within"
+            else:
+                extra_star_params.extend(["--outSAMunmapped", "Within"])
+            if read_files_in.endswith(".gz") and "--readFilesCommand" not in extra_star_params:
+                extra_star_params.extend(["--readFilesCommand", "gzip", "-dc"])
         logging.info("STAR genome mapping log:\n")
         star_align(
             genome_dir=starref,
-            read_files_in=os.path.join(outputfolder, "combine.fq"),
+            read_files_in=read_files_in or os.path.join(outputfolder, "combine.fq"),
             out_prefix=star_output_prefix,
             run_thread_n=int(threadnum),
             gtf_file=gtffile,
             extra_params=extra_star_params,
         )
+        if align_only:
+            return star_sorted_bam if "M" in options else star_unsorted_bam
 
     filtered_bam = os.path.join(outputfolder, "STAR/tempfiltered.bam")
 
@@ -604,3 +618,125 @@ def genomemapping(starref, gtffile, threadnum, options, outputfolder, STARparamf
     logging.info(f"genomemapping step ends\n")
     
     return filtered_bam
+
+
+def addunmap(outputfolder, threadnum=4):
+    """Restore STAR flag-4 reads without changing the deduplicated alignments."""
+    folder = Path(outputfolder).resolve()
+    star = folder / "STAR"
+    target = star / "tempfiltered.bam"
+    raw = star / "tempAligned.out.bam"
+    sorted_raw = star / "tempAligned.sortedByCoord.out.bam"
+    threads = ["-@", str(threadnum)]
+    have_filtered = target.is_file()
+    header = ""
+    if have_filtered:
+        subprocess.run(["samtools", "quickcheck", target], check=True)
+        stats = json.loads(subprocess.check_output(
+            ["samtools", "flagstat", *threads, "-O", "json", target]
+        ))
+        mapped = sum(group["mapped"] for group in stats.values())
+        existing = sum(group["total"] for group in stats.values()) - mapped
+        if existing:
+            print(f"{target} already contains {existing} unmapped records. No changes made.")
+            return
+        header = subprocess.check_output(["samtools", "view", "--no-PG", "-H", target], text=True)
+
+    sources = [path for path in (raw, sorted_raw) if path.is_file()]
+    if len(sources) == 2:
+        # The filtered BAM records the original samtools input even after a later Step 4 run.
+        used = [path for path in sources if path.name in header]
+        if len(used) == 1:
+            sources = used
+    params = {}
+    if not sources:
+        for fastq in (folder / "combine.fq", folder / "interim/combine.fq.gz", folder / "combine.fq.gz"):
+            if fastq.is_file():
+                break
+        else:
+            raise FileNotFoundError("No original STAR BAM, combine.fq or compressed combine.fq.gz found.")
+    if len(sources) != 1 and (folder / "ASTRO.log.out").is_file():
+        with open(folder / "ASTRO.log.out") as log:
+            log.readline()
+            params, _ = json.JSONDecoder().raw_decode(log.read().lstrip())
+    if len(sources) == 2 and ("options" not in params or not int(params.get("steps", 2)) & 2):
+        raise ValueError("Both STAR BAMs exist. Cannot identify the original Step 2 input.")
+    use_markdup = sources == [sorted_raw] or "M" in params.get("options", "")
+    source = sorted_raw if use_markdup else raw
+
+    star.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=star, prefix="addunmap_") as tmp:
+        work = Path(tmp)
+        filtered = target
+        if not sources or not have_filtered:
+            # Rerun only the missing parts of Step 2, away from the original logs and BAMs.
+            (work / "STAR").mkdir()
+            (work / "temps").mkdir()
+            if sources:
+                (work / "STAR" / source.name).symlink_to(source)
+            else:
+                if not params.get("starref") or params["starref"] == "NA":
+                    raise ValueError("Step 2 requires the original starref in ASTRO.log.out.")
+                for key in ("starref", "gtffile", "STARparamfile4genome"):
+                    path = params.get(key)
+                    if path and path != "NA" and not os.path.exists(path):
+                        params[key] = str(folder.parent / path)
+                print(f"Original BAM missing. Rerunning Step 2 alignment from {fastq}.", flush=True)
+            result = genomemapping(
+                "NA" if sources else params["starref"], params.get("gtffile", "NA"), threadnum,
+                "M" if use_markdup else "", tmp, params.get("STARparamfile4genome", "NA"),
+                read_files_in=None if sources else str(fastq), align_only=have_filtered,
+            )
+            if have_filtered:
+                source = Path(result)
+            else:
+                filtered = Path(result)
+                source = work / "STAR" / source.name
+                mapped = int(subprocess.check_output(["samtools", "view", "-c", filtered]))
+                header = subprocess.check_output(["samtools", "view", "--no-PG", "-H", filtered], text=True)
+
+        subprocess.run(["samtools", "quickcheck", source], check=True)
+        source_header = subprocess.check_output(["samtools", "view", "--no-PG", "-H", source], text=True)
+        if ([s for s in header.splitlines() if s.startswith("@SQ\t")] !=
+                [s for s in source_header.splitlines() if s.startswith("@SQ\t")]):
+            raise ValueError("The STAR BAM and filtered BAM have different reference sequences.")
+
+        unmapped = work / "unmapped.bam"
+        read_cmd = ["samtools", "view", *threads, "-f", "4", source]
+        write_cmd = ["samtools", "view", *threads, "--no-PG", "-b", "-o", unmapped, "-"]
+        count = 0
+        with subprocess.Popen(read_cmd, stdout=subprocess.PIPE, text=True) as reader, \
+                subprocess.Popen(write_cmd, stdin=subprocess.PIPE, text=True) as writer:
+            writer.stdin.write(header)
+            for line in reader.stdout:
+                fields = line.rstrip("\n").split("\t")
+                _, sep, barcode_umi = fields[0].partition("|:_:|")
+                if not sep:
+                    raise ValueError(f"Missing ASTRO barcode and UMI in read name: {fields[0]}")
+                score = next((tag[5:] for tag in fields[11:] if tag.startswith("AS:i:")), 0)
+                length = len(fields[9]) if fields[9] != "*" else 0
+                count += 1
+                fields[0] = f"{mapped + count}_{barcode_umi}:{score}:{length}"
+                writer.stdin.write("\t".join(fields) + "\n")
+        if reader.returncode or writer.returncode:
+            raise RuntimeError("samtools failed to extract unmapped records.")
+        if not count and have_filtered:
+            print("No flag-4 reads found in the STAR BAM. Check --outSAMunmapped Within. No changes made.")
+            return
+
+        # Copy the existing BAM blocks without decompressing or resorting mapped reads.
+        merged = work / "merged.bam"
+        subprocess.run(["samtools", "cat", "--no-PG", "-o", merged, filtered, unmapped], check=True)
+        subprocess.run(["samtools", "quickcheck", merged], check=True)
+        merged.chmod(filtered.stat().st_mode)
+        indexes = []
+        for suffix, flag in ((".bai", "-b"), (".csi", "-c")):
+            for index in (target.with_suffix(".bam" + suffix), target.with_suffix(suffix)):
+                if index.is_file():
+                    updated = work / index.name
+                    subprocess.run(["samtools", "index", flag, merged, updated], check=True)
+                    indexes.append((updated, index))
+        os.replace(merged, target)
+        for updated, index in indexes:
+            os.replace(updated, index)
+        print(f"Added {count} unmapped records to {target}. Kept {mapped} mapped records.")

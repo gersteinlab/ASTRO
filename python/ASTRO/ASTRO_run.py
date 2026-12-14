@@ -3,6 +3,8 @@ from ASTRO.ASTRO_core import ASTRO
 from ASTRO.featurefilter import filtMATbyRT
 import argparse
 import json
+import subprocess
+import sys
 
 
 def main():
@@ -21,12 +23,34 @@ def main():
 
     Command-line Usage:
         ASTRO [json_file] [--param value] ...
+        ASTRO addunmap outputfolder
         ASTRO --json_file_path config.json
         ASTRO --R1 reads1.fq --R2 reads2.fq --barcode_file barcodes.txt ...
 
     See README.md for complete parameter documentation and usage examples.
     """
-    parser = argparse.ArgumentParser(description="get information")
+    if sys.argv[1:2] == ["addunmap"]:
+        from .genomemapping import addunmap
+
+        parser = argparse.ArgumentParser(
+            prog="ASTRO addunmap",
+            description="Restore unmapped reads in STAR/tempfiltered.bam.",
+        )
+        parser.add_argument("outputfolder", help="Existing ASTRO output directory")
+        parser.add_argument("--threadnum", type=int, default=4, help="Threads for samtools and STAR")
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            addunmap(args.outputfolder, args.threadnum)
+        except subprocess.CalledProcessError as exc:
+            parser.exit(1, f"ASTRO addunmap: {exc.stderr or exc}\n")
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.exit(1, f"ASTRO addunmap: {exc}\n")
+        return
+
+    parser = argparse.ArgumentParser(
+        description="get information",
+        epilog="Use ASTRO addunmap OUTPUTFOLDER to restore unmapped reads in STAR/tempfiltered.bam.",
+    )
 
     parser.add_argument(
         "json_file_path1", nargs="?", default=None, help="json file for the input"

@@ -4,7 +4,6 @@ import re
 import math
 import multiprocessing
 import logging
-from .validgene import getvalidedgtf_parallel
 
 def inter_bed2geneFile(
     inputbed, outputfile, gtffile, keep_temp=False, log_function=print
@@ -624,6 +623,8 @@ def countfeature(
     logging.info("countfeature step starts.\n")
 
     if genes2check:
+        from .validgene import getvalidedgtf_parallel
+
         logging.info("gene feature check step starts.\n")
         usedgtf = getvalidedgtf_parallel(gtfin=gtffile, outputfolder=outputfolder, genes2check=genes2check, hangout=5, threadsnum=threadnum)
         def count_lines(fname):
