@@ -650,7 +650,8 @@ def demultiplexing(
     outputfolder, 
     limitOutSAMoneReadBytes4barcodeMapping, 
     barcodeposition='NA', 
-    barcodelengthrange='NA'):
+    barcodelengthrange='NA',
+    barcode_rescue='star', barcode_lengths=None):
 
     """
     Perform demultiplexing of spatial transcriptomics sequencing data.
@@ -703,6 +704,13 @@ def demultiplexing(
     threadnum = str(threadnum)
 
     
+    if barcode_rescue not in ("star", "linker-aware"):
+        raise ValueError("Unknown barcode rescue method")
+    if barcode_rescue == "linker-aware":
+        from .barcode_rescue import ConditionalRescue
+        rescue = ConditionalRescue(StructureBarcode, barcode_file, barcodeposition,
+                                   barcodelengthrange, int(threadnum), barcode_lengths)
+
     if PrimerStructure != "NA":
         prefixread1 = PrimerStructure.split('_', 1)[0]
         suffixread1 = PrimerStructure.rsplit('_', 1)[-1]
@@ -722,6 +730,15 @@ def demultiplexing(
     logging.info("cutadapt for barcode log:\n")
     singleCutadapt(StructureBarcode,index_fq,CleanFq1,threadnum)
 
+
+    if barcode_rescue == "linker-aware":
+        rescue.run(CleanFq1, index_fq, CleanFq2, UMI_fq, CombineFq, temps_path)
+        os.remove(index_fq)
+        os.remove(UMI_fq)
+        if PrimerStructure != "NA":
+            os.remove(CleanFq2)
+        logging.info("demultiplexing step ends")
+        return
 
     barcode_dict = {}
     with open(barcode_file, 'r') as barcodes_in, open(barcode_db_fa, 'w') as barcode_db_file:

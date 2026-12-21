@@ -53,6 +53,13 @@ def main():
     )
     parser.add_argument("--barcodemode", choices=["singlecell", "spatial"], help="Barcode processing mode: 'singlecell' or 'spatial'")
     parser.add_argument("--genes2check", help="path to a file listing targets to validate (each line must equal GTF col9)") 
+    parser.add_argument(
+        "--barcode-rescue", choices=("star", "linker-aware"),
+        help="Spatial barcode rescue after exact lookup (default: star). "
+             "linker-aware adjusts boundaries for imperfect linkers (dual spatial tags).",
+    )
+    parser.add_argument("--barcode-lengths", metavar=("X", "Y"), nargs=2, type=int,
+                        help="Axis lengths for ambiguous manual linker-aware layouts")
     parser.add_argument("--barcodeposition")
     parser.add_argument("--barcodelengthrange")
     parser.add_argument("--threadnum", required=False)
@@ -87,6 +94,8 @@ def main():
     workflow = args.workflow
 
     if workflow == "old":
+        if args.barcode_rescue == "linker-aware":
+            parser.error("Conditional barcode rescue requires the new workflow")
         from .olddriver import run_old_pipeline
 
         all_args = dict(vars(args))

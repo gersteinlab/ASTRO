@@ -120,7 +120,7 @@ def ASTRO(**kwargs):
         if args.get(k) is None:
             args[k] = v
 
-    WHITELIST = {'options', 'threadnum', 'barcodemode', 'R1', 'R2', 'PrimerStructure', 'StructureUMI', 'StructureBarcode', 'filterlogratio', 'starref', 'barcode_read', 'transcript_read', 'qualityfilter', 'workflow', 'addlowqreads', 'barcode_file', 'json_file_path', 'json_file_path1',
+    WHITELIST = {'barcode_lengths', 'barcode_rescue', 'options', 'threadnum', 'barcodemode', 'R1', 'R2', 'PrimerStructure', 'StructureUMI', 'StructureBarcode', 'filterlogratio', 'starref', 'barcode_read', 'transcript_read', 'qualityfilter', 'workflow', 'addlowqreads', 'barcode_file', 'json_file_path', 'json_file_path1',
     'gtffile', 'steps','outputfolder', 'STARparamfile4genome','genes2check', 'barcode_threshold', 'barcodelength', 'barcodeposition', 'barcodelengthrange', 'ReadLayout', 'limitOutSAMoneReadBytes4barcodeMapping',  'not_organize_result', 'manually_set_barcode_details'}
     invalid_keys = set(args.keys()) - WHITELIST
     if invalid_keys:
@@ -160,7 +160,14 @@ def ASTRO(**kwargs):
     or data.get("barcodemode")
     or "spatial")
 
+    args['barcode_rescue'] = args.get('barcode_rescue') or 'star'
+    if args['barcode_rescue'] not in ('star', 'linker-aware'):
+        sys.exit("barcode_rescue must be star or linker-aware")
     if args['steps'] & 1:
+        if args['barcode_rescue'] == 'linker-aware' and (
+            args['barcodemode'] != 'spatial' or args['ReadLayout'] != 'singleend'
+        ):
+            sys.exit("Conditional barcode rescue requires spatial mode and singleend ReadLayout")
         if args.get('barcode_read') and args.get('R1'):
             sys.exit("barcode_read and R1 are same things, duplicated settings")
         if args.get('barcode_read'):
@@ -191,6 +198,12 @@ def ASTRO(**kwargs):
             or sys.exit("StructureBarcode is not specified in both parser and json")
         )
         
+        if args['barcode_rescue'] == 'linker-aware' and not args['manually_set_barcode_details']:
+            from .barcode_rescue import layout_lengths
+            lengths = layout_lengths(args['StructureBarcode'])
+            if args.get('barcode_lengths') and list(args['barcode_lengths']) != lengths:
+                sys.exit("barcode_lengths conflicts with StructureBarcode")
+            args['barcode_lengths'] = lengths
         if not args['manually_set_barcode_details']:
             args['StructureBarcode'], args['barcodeposition'], args['barcodelengthrange']  =  auto_set_barcodes(args['StructureBarcode'])
 
@@ -267,11 +280,13 @@ def ASTRO(**kwargs):
                 demultiplexing(
                     read1=args['R1'],
                     read2=args['R2'],
-                    barcode_file=bcfile, 
+                    barcode_file=bcfile,
+                    barcode_rescue=args['barcode_rescue'],
+                    barcode_lengths=args.get('barcode_lengths'),
                     PrimerStructure=args['PrimerStructure'],
                     StructureUMI=args['StructureUMI'],
                     StructureBarcode=args['StructureBarcode'],
-                    threadnum=args['threadnum'], 
+                    threadnum=args['threadnum'],
                     outputfolder=args['outputfolder'],
                     barcodeposition=args['barcodeposition'],
                     barcodelengthrange=args['barcodelengthrange'],
