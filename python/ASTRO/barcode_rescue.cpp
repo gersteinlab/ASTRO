@@ -82,6 +82,7 @@ struct Pattern {
 
 struct Axis {
     int length=0, low=0, high=0;
+    bool reversed=false;
     vector<string> refs;
     vector<Pattern> patterns;
     vector<uint16_t> table;
@@ -113,6 +114,7 @@ struct Axis {
         length=refs.front().size();
         low=max(1,length-limit);
         high=length+limit;
+        reversed=reverse;
         for (const auto &ref : refs) {
             if (int(ref.size())!=length) throw invalid_argument("Inconsistent axis lengths");
             // Reversed X allows one Myers scan for all suffix lengths.
@@ -148,6 +150,11 @@ struct Axis {
     }
     int64_t lengthCount() const {return refs.size();}
     const char* backend() const {return table.empty()?"hybrid":"compact";}
+    // Edit distance of reference i to the window ending at end, over the
+    // window lengths lo..hi. Y always has lo equal to hi.
+    int scan(int i,const string &s,int end,int lo,int hi) const {
+        return patterns[i].distance(s,end-hi,end,reversed?lo:0);
+    }
 
     Hit cached(const string &s,int begin,int end) const {
         if (table.empty()) {
@@ -164,10 +171,9 @@ struct Axis {
         return w ? Hit{w>>8,(w&255)==tie_id?-1:w&255} : Hit{};
     }
 
-    // Negative begin denotes X. Search suffixes ending at the linker.
-    Hit lookup(const string &s,int begin,int end) const {
-        bool suffix=begin<0;
-        int first=suffix?low:end-begin, last=suffix?min(end,high):end-begin;
+    // Best reference by edit distance for the window ending at end, over the
+    // window lengths first..last.
+    Hit lookup(const string &s,int end,int first,int last) const {
         Hit best;
         int radius=table.empty() ? (near.size()==refs.size()?0:1) : limit;
         for(int n=first;n<=last;++n) {
@@ -178,15 +184,16 @@ struct Axis {
         // Noncanonical bases are not cached and may add tied candidates.
         if (best.id && s.find_first_not_of("ACGT",end-last)>=size_t(end)) return best;
         best=Hit{};
-        for(int i=0;i<int(patterns.size());++i)
-            best.add(patterns[i].distance(s,suffix?end-last:begin,end,suffix?low:0),i+1);
+        for(int i=0;i<int(patterns.size());++i) best.add(scan(i,s,end,first,last),i+1);
         return best;
     }
 };
 
+// u, v: linker start and end. w: tail start. a: where the X tag starts in an
+// undamaged read, from the position of the UMI, or -1 when it is not known.
 struct Row {
     string name, raw, transcript, umi, quality;
-    int u,v,w;
+    int u,v,w,a;
 };
 
 struct Decoder {
@@ -225,68 +232,98 @@ struct Decoder {
             <<") legal_pairs="<<count<<" complete="<<complete<<'\n';
     }
 
+    // One tag window ending at end. It may start anywhere from end-last to
+    // end-first; with first equal to last the whole window is compared.
     struct Span {
         Hit best;
         vector<int> costs;
-        void fill(const Axis &axis,const string &s,int begin,int end) {
-            if (!costs.empty()) return;
-            bool suffix=begin<0;
-            for (auto &pat:axis.patterns)
-                costs.push_back(pat.distance(s,suffix?max(0,end-axis.high):begin,end,
-                                             suffix?axis.low:0));
+        int end=0, first=0, last=0;
+        void find(const Axis &axis,const string &s) {
+            best=axis.lookup(s,end,first,last);
         }
+        void fill(const Axis &axis,const string &s) {
+            if (!costs.empty()) return;
+            for (int i=0;i<int(axis.refs.size());++i)
+                costs.push_back(axis.scan(i,s,end,first,last));
+        }
+    };
+    struct Pair {
+        Hit hit;
+        int x=absent, y=absent;     // the two tags' own distances
     };
     // A legal unique independent optimum is also the constrained optimum.
     // Otherwise re-score all legal edges, including tied and second choices.
-    Hit joint(Span &a,Span &b,const string &s,int u,int v,int w) const {
+    Pair joint(Span &a,Span &b,const string &s) const {
         int i=a.best.id-1,j=b.best.id-1;
         if (complete || (i>=0 && j>=0 && allowed[i].count(j))) {
-            return {a.best.cost+b.best.cost,
-                    i<0||j<0 ? -1 : int64_t(i)*y.lengthCount()+j+1};
+            return {{a.best.cost+b.best.cost,
+                     i<0||j<0 ? -1 : int64_t(i)*y.lengthCount()+j+1},a.best.cost,b.best.cost};
         }
-        a.fill(x,s,-1,u);
-        b.fill(y,s,v,w);
-        Hit best;
+        a.fill(x,s);
+        b.fill(y,s);
+        Pair best;
         for (int ix=0;ix<int(a.costs.size());++ix) {
-            if (a.costs[ix]+b.best.cost>best.cost) continue;
-            for (int iy:allowed[ix])
-                best.add(a.costs[ix]+b.costs[iy],int64_t(ix)*y.lengthCount()+iy+1);
+            if (a.costs[ix]+b.best.cost>best.hit.cost) continue;
+            for (int iy:allowed[ix]) {
+                int d=a.costs[ix]+b.costs[iy];
+                if (d<best.hit.cost) { best.x=a.costs[ix]; best.y=b.costs[iy]; }
+                best.hit.add(d,int64_t(ix)*y.lengthCount()+iy+1);
+            }
         }
         return best;
     }
 
     int64_t call(const Row &r) const {
         const string &s = r.raw;
+        // An exact linker keeps the boundaries. Otherwise each boundary may
+        // move by up to shift bases.
         int n=s.size(), radius=linker.distance(s,r.u,r.v)==0?0:shift;
         int vlo=max(0,r.v-radius),vhi=min(n,r.v+radius);
         int wlo=max(0,r.w-radius),whi=min(n,r.w+radius);
         if (whi-vlo<y.low || wlo-vhi>y.high) return 0;
         Span ys[5][5];
         Hit best;
-        int tails[5],budget=absent;
+        int tails[5];
+        bool accepted=false;
         for(int w=wlo;w<=whi;++w) {
             tails[w-wlo]=radius ? tail.distance(s,w,min(n,w+tail.size)):0;
-            for(int v=vlo;v<=min(vhi,w);++v)
-                ys[v-vlo][w-wlo].best=y.lookup(s,v,w);
+            for(int v=vlo;v<=min(vhi,w);++v) {
+                auto &b=ys[v-vlo][w-wlo];
+                b.end=w;
+                b.first=b.last=w-v;
+                b.find(y,s);
+            }
         }
         for(int u=max(x.low,r.u-radius);u<=min(n,r.u+radius);++u) {
             Span a;
-            a.best=x.lookup(s,-1,u);
+            a.end=u;
+            a.first=x.low;
+            a.last=min(u,x.high);
+            if (r.a>=0) {
+                // The UMI fixes where X starts: the window is s[r.a:u]. The
+                // whole window is compared by edit distance, as for Y, so a
+                // base left in front of the tag counts as one edit.
+                int window=u-r.a;
+                if (window<x.low || window>x.high) continue;
+                a.first=a.last=window;
+            }
+            a.find(x,s);
             for(int v=max(vlo,u+1);v<=vhi;++v) {
                 int ld=radius?linker.distance(s,u,v):0;
                 for(int w=max(wlo,v);w<=whi;++w) {
                     auto &b=ys[v-vlo][w-wlo];
                     int extra=ld+tails[w-wlo];
                     if (extra+a.best.cost+b.best.cost>best.cost) continue;
-                    Hit pair=joint(a,b,s,u,v,w);
-                    int score=pair.cost+extra;
-                    if(score<best.cost) budget=pair.cost;
-                    else if(score==best.cost) budget=min(budget,pair.cost);
-                    best.add(score,pair.id);
+                    Pair pair=joint(a,b,s);
+                    int score=pair.hit.cost+extra;
+                    bool fits=pair.hit.cost<=limit;
+                    if(score<best.cost) accepted=fits;
+                    else if(score==best.cost) accepted=accepted || fits;
+                    best.add(score,pair.hit.id);
                 }
             }
         }
-        return budget<=limit ? best.id:0;
+        return accepted ? best.id:0;
     }
 };
 } // namespace
@@ -302,13 +339,13 @@ static PyObject* run(PyObject*, PyObject *args) try {
     cin.tie(nullptr);
     vector<Row> rows(16384);
     vector<int64_t> calls(rows.size());
-    long long accepted=0, tied=0, total=0;
+    long long accepted=0, tied=0, total=0, anchored=0;
     while (cin) {
         int n=0;
         for (auto &r:rows) {
             if (!(cin >> r.name)) break;
-            if (!(cin >> r.raw >> r.u >> r.v >> r.w >> r.transcript >> r.umi >> r.quality)
-                || r.u<0 || r.v<=r.u || r.w<r.v || r.w>int(r.raw.size())
+            if (!(cin >> r.raw >> r.u >> r.v >> r.w >> r.a >> r.transcript >> r.umi >> r.quality)
+                || r.u<0 || r.v<=r.u || r.w<r.v || r.w>int(r.raw.size()) || r.a<-1
                 || r.quality.size()!=r.transcript.size())
                 throw invalid_argument("Invalid rescue record " + r.name);
             ++n;
@@ -318,6 +355,7 @@ static PyObject* run(PyObject*, PyObject *args) try {
         for (int i=0; i<n; ++i) calls[i]=decoder.call(rows[i]);
         for (int i=0; i<n; ++i) {
             int64_t p=calls[i];
+            anchored+=rows[i].a>=0;
             if (p<0) ++tied;
             if (p<=0) continue;
             ++accepted;
@@ -329,7 +367,8 @@ static PyObject* run(PyObject*, PyObject *args) try {
     }
     cout.flush();
     cerr << "linker-aware candidates=" << total << " assigned=" << accepted
-         << " tied=" << tied << " rejected=" << total-accepted-tied << '\n';
+         << " tied=" << tied << " rejected=" << total-accepted-tied
+         << " x_start_known=" << anchored << '\n';
     if (!cout || cin.bad()) throw runtime_error("Decoder stream error");
     Py_RETURN_NONE;
 } catch (const std::exception &e) {

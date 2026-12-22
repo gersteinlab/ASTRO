@@ -1,6 +1,7 @@
 """Opt-in conditional rescue for spatial, two-axis barcodes."""
+from collections import Counter
 from contextlib import ExitStack
-from itertools import zip_longest
+from itertools import islice, zip_longest
 import sys
 import logging
 import os
@@ -75,7 +76,8 @@ def worker_command(pairs, linker, tail, threads):
 
 
 class ConditionalRescue:
-    def __init__(self, structure, barcode_file, position, length_range, threads, lengths=None):
+    def __init__(self, structure, barcode_file, position, length_range, threads, lengths=None,
+                 umi_structure=None):
         from cutadapt.adapters import BackAdapter, FrontAdapter
 
         match = re.fullmatch(r"(\d+)_([ACGT]{1,64}):\2\.\.\.([ACGT]{1,64})", structure)
@@ -102,6 +104,36 @@ class ConditionalRescue:
         if self.min_len < 1 or self.min_len > self.max_len or threads < 1:
             raise ValueError("Invalid barcode length range or thread count")
         self.threads = threads
+        # The UMI ends a fixed distance before the linker. That distance, read
+        # from the first reads, places the left end of the X tag.
+        self.x_length = nx
+        self.umi_end = self.x_offset = None
+        after = re.fullmatch(r"([ACGT]{1,64})_(\d+)", umi_structure or "")
+        before = re.fullmatch(r"(\d+)_([ACGT]{1,64})", umi_structure or "")
+        fixed = re.fullmatch(r"(\d+)_(\d+)", umi_structure or "")
+        if after:
+            # ADAPTER_N: the UMI is the N bases after the adapter.
+            locate = FrontAdapter(after[1], max_errors=0.25).aligner.locate
+            self.umi_size = int(after[2])
+
+            def umi_end(sequence):
+                found = locate(sequence)
+                return found[3] + self.umi_size if found else None
+            self.umi_end = umi_end
+        elif before:
+            # N_ADAPTER: the UMI is the N bases before the adapter.
+            locate = BackAdapter(before[2], max_errors=0.25).aligner.locate
+            self.umi_size = int(before[1])
+
+            def umi_end(sequence):
+                found = locate(sequence)
+                return found[2] if found else None
+            self.umi_end = umi_end
+        elif fixed:
+            # START_N: the UMI is N bases from a fixed position.
+            self.umi_size = int(fixed[2])
+            end = int(fixed[1]) - 1 + self.umi_size
+            self.umi_end = lambda sequence: end
         try:
             from . import _barcode_rescue
         except ImportError as exc:
@@ -124,6 +156,43 @@ class ConditionalRescue:
             raise ValueError("Cutadapt CLI and API disagree on the barcode query. "
                              "Check that they come from the same environment.")
         return u, v, w
+
+    def _learn_x_start(self, raw, sample=20000, minimum=100):
+        # Distance from the end of the UMI to the linker in the first reads.
+        # One dominant value means the UMI sits a fixed distance before X.
+        import dnaio
+
+        self.x_offset = None
+        if self.umi_end is None:
+            logging.info("X start: not anchored, the UMI structure gives no position in the barcode read")
+            return
+        seen = Counter()
+        with _fastq_open(raw, "rb") as handle, dnaio.open(handle, fileformat="fastq") as reads:
+            for record in islice(reads, sample):
+                front = self.front(record.sequence)
+                end = self.umi_end(record.sequence)
+                if front and end is not None:
+                    seen[front[2] - end] += 1
+        total = sum(seen.values())
+        distance, count = seen.most_common(1)[0] if seen else (0, 0)
+        if total < minimum or 2 * count < total or distance < self.x_length:
+            logging.info("X start: not anchored, no dominant distance from the UMI to the linker "
+                         "(%d reads, most frequent %d nt in %d)", total, distance, count)
+            return
+        self.x_offset = distance - self.x_length
+        logging.info("X start: anchored %d nt after the UMI (UMI to linker is %d nt in %d of %d reads)",
+                     self.x_offset, distance, count, total)
+
+    def _x_start(self, sequence, umi):
+        # -1 when the position of the UMI is unknown or disagrees with the
+        # UMI that the Cutadapt CLI extracted.
+        if self.x_offset is None:
+            return -1
+        end = self.umi_end(sequence)
+        size = self.umi_size
+        if end is None or end < size or len(umi) != size or sequence[end - size:end] != umi:
+            return -1
+        return end + self.x_offset
 
     def _stream(self, paths, direct, pipe):
         import dnaio
@@ -162,12 +231,14 @@ class ConditionalRescue:
                     missing += 1
                     continue
                 u,v,w = bounds
-                pipe.write(f"{name}\t{raw.sequence}\t{u}\t{v}\t{w}\t{seq}\t"
+                start = self._x_start(raw.sequence, umi.sequence)
+                pipe.write(f"{name}\t{raw.sequence}\t{u}\t{v}\t{w}\t{start}\t{seq}\t"
                            f"{umi.sequence or '-'}\t{transcript.qualities}\n")
         logging.info("Direct barcode hits written=%d, missing linked boundaries=%d", exact, missing)
 
     def run(self, raw, index, transcript, umi, combined, temp_dir):
         logging.info("Spatial barcode rescue: linker-aware, threads=%d", self.threads)
+        self._learn_x_start(raw)
         with tempfile.TemporaryDirectory(dir=temp_dir) as tmp:
             base = Path(tmp)
             pairs = base / "pairs.tsv"

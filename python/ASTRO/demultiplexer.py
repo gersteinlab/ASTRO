@@ -709,7 +709,8 @@ def demultiplexing(
     if barcode_rescue == "linker-aware":
         from .barcode_rescue import ConditionalRescue
         rescue = ConditionalRescue(StructureBarcode, barcode_file, barcodeposition,
-                                   barcodelengthrange, int(threadnum), barcode_lengths)
+                                   barcodelengthrange, int(threadnum), barcode_lengths,
+                                   umi_structure=StructureUMI)
 
     if PrimerStructure != "NA":
         prefixread1 = PrimerStructure.split('_', 1)[0]
