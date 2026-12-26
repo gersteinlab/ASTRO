@@ -3,6 +3,8 @@ The usage instructions for the ASTRO Python package are as follows. Our code has
 
 This method has been published in Bioinformatics (https://doi.org/10.1093/bioinformatics/btaf688).
 
+ASTRO uses **STAR by default** to rescue spatial barcodes that miss exact lookup. For dual-tag spatial libraries, you can enable [linker-aware barcode rescue](BARCODE_RESCUE.md) in step 1. Step 2 continues to use STAR for genome alignment.
+
 # 1. Functional Overview
 Demultiplexing: Adapter trimming, UMI, and Barcode splitting.  
 Genome Mapping: Uses STAR to align reads to the genome and optionally removes duplicate reads using either samtools markdup or a custom deduplication module.  
@@ -28,6 +30,8 @@ cd python
 ```bash
 pip install .
 ```
+
+To build the optional linker-aware decoder, make a C++17 compiler, Python development headers and OpenMP available before installation. ASTRO builds the extension during installation and never invokes a compiler while processing reads. The default STAR workflow also works without the extension.
 
 For RNA velocity utilities, install the optional velocity dependencies:
 ```bash
@@ -233,6 +237,20 @@ The ASTRO script accepts parameters via the command line or a JSON file. The mai
       </td>
     </tr>
     <tr>
+      <td><code>--barcode-rescue</code> (JSON <code>barcode_rescue</code>)</td>
+      <td>No</td>
+      <td>Step 1</td>
+      <td><code>star</code></td>
+      <td>Use <code>star</code> or <code>linker-aware</code> for spatial barcode rescue after exact lookup. The latter supports two spatial tags in the new workflow with single-end transcript reads.</td>
+    </tr>
+    <tr>
+      <td><code>--barcode-lengths X Y</code> (JSON <code>barcode_lengths</code>)</td>
+      <td>Only for ambiguous manual layouts</td>
+      <td>Step 1</td>
+      <td>Inferred</td>
+      <td>Provide the X and Y lengths in nucleotides if the manual linker-aware configuration leaves their split ambiguous. For example, use <code>--barcode-lengths 8 12</code> or the JSON array <code>[8, 12]</code>.</td>
+    </tr>
+    <tr>
       <td>barcodeposition</td>
       <td>No</td>
       <td>Step 1</td>
@@ -299,9 +317,9 @@ Overrides JSON values if explicitly provided.
 ASTRO --R1 R1.fq --R2 R2.fq \
 --barcode_file spatial_barcodes.txt \
 --gtffile hsa.no_piRNA.gtf --starref StarIndex/ \
---PrimerStructure AAGCAGTGGTATCAACGCAGAGTGAATGGG_b_A{10}N{150} \
+--PrimerStructure 'AAGCAGTGGTATCAACGCAGAGTGAATGGG_b_A{10}N{150}' \
 --StructureUMI CAAGCGTTGGCTTCTCGCATCT_10 \
---StructureBarcode 20_ATCCACGTGCTTGAGAGGCCAGAGCATTCG:ATCCACGTGCTTGAGAGGCCAGAGCATTCG...GTGGCCGATGTTTCGCATCGGCGTACGACT \
+--StructureBarcode 8_ATCCACGTGCTTGAGAGGCCAGAGCATTCG:ATCCACGTGCTTGAGAGGCCAGAGCATTCG_8_GTGGCCGATGTTTCGCATCGGCGTACGACT \
 --threadnum 16 \
 --steps 7 \
 --outputfolder output/
@@ -332,6 +350,20 @@ If options include H, it means that when a single read aligns to multiple genes,
 If options include M, samtools markdup will be used to mark and remove duplicate reads.  If M is not included, the built-in ASTRO deduplication logic will be used: This logic relies on UMIs and barcodes to determine duplicates and uses alignment score for filtering.
 
 
+### 3.2.3 Spatial barcode rescue
+
+To enable linker-aware rescue for a compatible spatial sample, run
+
+```bash
+ASTRO sample.json --barcode-rescue linker-aware
+```
+
+You can also set `"barcode_rescue": "linker-aware"` in the sample JSON. Use `ASTRO sample.json --barcode-rescue star` to override that setting. When neither the command line nor the JSON specifies a method, ASTRO uses STAR.
+
+An exact linker keeps the Cutadapt boundaries fixed. For an imperfect linker, ASTRO compares nearby boundaries and accepts only a unique best pixel with a combined X and Y edit distance of at most three. The whitelist can omit pixel combinations. Both axes use the same backend, selected automatically from the longer tag length and the number of coordinates. An 8+12 nt layout keeps its original tag lengths.
+
+See the [barcode rescue guide](BARCODE_RESCUE.md) for installation checks, automatic and manual layouts, whitelist requirements and guidance for short tags.
+
 # 4.A Simple Example
 
 ## 4.1 Assume the following files are prepared:  
@@ -340,22 +372,25 @@ If options include M, samtools markdup will be used to mark and remove duplicate
 - **mouseIndex/**: a STAR genome indexes for mouse genome.
 - **mmu.mod.gtf**: Gene annotation file
 
-## 4.2 Create the following JSON file (example/test.json):  
-{\
-    "barcode_read": "example.barcodeRead.fastq.gz", \
-    "transcript_read": "example.transRead.fastq.gz", \
-    "barcode_file": "spatial_barcodes.txt", \
-    "PrimerStructure": "AAGCAGTGGTATCAACGCAGAGTGAATGGG_b_A{10}N{150}",\
-    "StructureUMI": "CAAGCGTTGGCTTCTCGCATCT_10", \
-    "StructureBarcode": "20_ATCCACGTGCTTGAGAGGCCAGAGCATTCG:ATCCACGTGCTTGAGAGGCCAGAGCATTCG...GTGGCCGATGTTTCGCATCGGCGTACGACT",\
-    "threadnum": 1, \
-    "steps": 7, \
-    "outputfolder": "output/", \
-    "gtffile": "mmu.mod.gtf", \
-    "starref": "mouseIndex/", \
-    "options": "H", \
-    "barcodeposition": "b16",\
-    "barcodelengthrange": "15_40" \
+## 4.2 Create the following JSON file (example/test.json)
+
+```json
+{
+    "barcode_read": "example.barcodeRead.fastq.gz",
+    "transcript_read": "example.transRead.fastq.gz",
+    "barcode_file": "spatial_barcodes.txt",
+    "PrimerStructure": "AAGCAGTGGTATCAACGCAGAGTGAATGGG_b_A{10}N{150}",
+    "StructureUMI": "CAAGCGTTGGCTTCTCGCATCT_10",
+    "StructureBarcode": "20_ATCCACGTGCTTGAGAGGCCAGAGCATTCG:ATCCACGTGCTTGAGAGGCCAGAGCATTCG...GTGGCCGATGTTTCGCATCGGCGTACGACT",
+    "threadnum": 1,
+    "steps": 7,
+    "outputfolder": "output/",
+    "gtffile": "mmu.mod.gtf",
+    "starref": "mouseIndex/",
+    "options": "H",
+    "barcodeposition": "b16",
+    "barcodelengthrange": "15_40",
+    "manually_set_barcode_details": true
 }
 ```
 

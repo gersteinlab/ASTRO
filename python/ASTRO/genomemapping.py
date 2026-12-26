@@ -11,6 +11,94 @@ import json
 from pathlib import Path
 
 
+SPATIAL_BARCODE = r".+\|:_:\|(.+)$"
+
+
+def _run_pipeline(*commands):
+    """Stream alignments and propagate failures from every process."""
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        processes = []
+        previous = None
+        for i, command in enumerate(commands):
+            output = subprocess.PIPE if i + 1 < len(commands) else None
+            process = stack.enter_context(subprocess.Popen(command, stdin=previous, stdout=output))
+            if previous is not None:
+                previous.close()
+            previous = process.stdout
+            processes.append(process)
+        for process in reversed(processes):
+            if process.wait():
+                raise subprocess.CalledProcessError(process.returncode, process.args)
+
+
+def _atac_inputs(out):
+    for folder in (out, out / "interim"):
+        for ext in ("fq", "fq.gz"):
+            files = [folder / f"combine{i}.{ext}" for i in (1, 2)]
+            if all(path.is_file() for path in files):
+                return files
+    raise FileNotFoundError(f"Expected combine1.fq and combine2.fq (plain or gzip) in {out}")
+
+
+def map_atac(reference, outputfolder, threads):
+    """Map spatial ATAC fragments, retaining a pair if either end maps."""
+    from pathlib import Path
+    from .demultiplexer2 import read_together
+
+    out = Path(outputfolder)
+    inputs = _atac_inputs(out)
+    target = out / "STAR"
+    target.mkdir(exist_ok=True)
+    workers = str(max(1, threads // 4))
+    with tempfile.TemporaryDirectory(dir=target, prefix=".atac-") as work:
+        tmp = Path(work)
+        r1, r2, single = (tmp / name for name in ("paired1.fq", "paired2.fq", "single.fq"))
+        pairs = singles = 0
+        with open(r1, "w") as first, open(r2, "w") as second, open(single, "w") as alone:
+            for (name, seq, qual), (_, tail, quality) in read_together(*inputs):
+                if not name.partition("|:_:|")[2]:
+                    raise ValueError(f"Missing spatial barcode in {name}")
+                if 12 <= len(tail) <= 45:
+                    first.write(f"@{name}\n{seq}\n+\n{qual}\n")
+                    second.write(f"@{name}\n{tail}\n+\n{quality}\n")
+                    pairs += 1
+                else:
+                    alone.write(f"@{name}\n{seq}\n+\n{qual}\n")
+                    singles += 1
+        if not (pairs or singles):
+            raise ValueError("No ATAC fragments to map")
+        print(f"ATAC fragments: {pairs} paired, {singles} single", flush=True)
+
+        alignments = []
+        for reads in ([r1, r2], [single]):
+            if not reads[0].stat().st_size:
+                continue
+            bam = reads[0].with_suffix(".bam")
+            _run_pipeline(
+                ["minimap2", "-ax", "sr", "-t", str(max(1, threads - int(workers) - 2)),
+                 reference, *reads],
+                ["samtools", "fixmate", "-m", "-u", "-", "-"],
+                ["samtools", "sort", "-@", workers, "-o", bam, "-"],
+            )
+            alignments.append(bam)
+        merge = [["samtools", "merge", "-u", "-", *alignments]] if len(alignments) > 1 else []
+        source = "-" if merge else alignments[0]
+        result = tmp / "tempfiltered.bam"
+        _run_pipeline(
+            *merge,
+            ["samtools", "markdup", "-r", "-u", "--barcode-rgx", SPATIAL_BARCODE,
+             "-@", workers, source, "-"],
+            ["samtools", "view", "-@", workers, "-b", "-e",
+             "!(flag & 4) || ((flag & 1) && !(flag & 8))", "-o", result, "-"],
+        )
+        subprocess.run(["samtools", "quickcheck", "-v", result], check=True)
+        subprocess.run(["samtools", "index", "-@", workers, result], check=True)
+        for path in (result, tmp / "tempfiltered.bam.bai"):
+            os.replace(path, target / path.name)
+
+
 def star_align(
     genome_dir,
     read_files_in,
@@ -74,13 +162,12 @@ def dedup_bam_samtools_markdup_2step(
     input_bam, output_bam, threads=1
 ):
     markdup_bam = output_bam + ".markdup.bam"
-    regex = r".+\|:_:\|(.+)$"
     markdup_cmd = [
         "samtools",
         "markdup",
         "-r",
         "--barcode-rgx",
-        regex,
+        SPATIAL_BARCODE,
         "-@",
         str(threads),
         "-O",

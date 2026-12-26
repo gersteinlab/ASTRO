@@ -48,7 +48,7 @@ def _concatenate_fastqs(paths, destination):
                     shutil.copyfileobj(source, output, 1024 * 1024)
 
 
-def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
+def singleCutadapt(barcodestr, outputfile, remainfa, threadnum, require_adapter=False):
     """
     Process FASTQ files using cutadapt to extract barcodes and UMIs based on structure definition.
 
@@ -61,6 +61,7 @@ def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
         outputfile (str): Base path for output files (not directly used)
         remainfa (str): Path to input FASTQ file to process
         threadnum (str): Number of threads for cutadapt operations
+        require_adapter (bool): Emit an empty mate when the ATAC tail adapter is missing.
 
     Returns:
         None: Creates 'index.fastq' and 'UMI.fastq' files in the output directory
@@ -85,13 +86,17 @@ def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
         command = ["cutadapt", "-Z", "-j", threadnum,
                    "-g" if forward else "-a", adapter,
                    "-e", "0.25", "-o", "-", remainfa]
+        if require_adapter:
+            command[1:1] = ["--rename", "{id} {adapter_name}"]
         with tempfile.TemporaryFile(mode="w+t") as log:
             process = subprocess.Popen(command, stdout=subprocess.PIPE,
                                        stderr=log, text=True)
             try:
                 with _fastq_open(outputfile, "wt") as out_handle:
                     for title, seq, qual in simple_fastq_iterator(process.stdout):
-                        if forward:
+                        if require_adapter and title.endswith(" no_adapter"):
+                            new_seq = new_qual = ""
+                        elif forward:
                             new_seq = seq[0:length]
                             new_qual = qual[0:length]
                         else:
@@ -150,7 +155,6 @@ def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
         for handle in iterators0:
             handle.close()
 
-    customsetting = "-Z -j " + threadnum
     array4barcodes = re.split(":", barcodestr)
 
     ii = 0
@@ -178,7 +182,7 @@ def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
         elif len(array4input) == 1:
             outputcommand = (
                 ["cutadapt"]
-                + [customsetting]
+                + ["-Z", "-j", threadnum]
                 + ["-g"]
                 + [array4input[0]]
                 + ["-e"]
@@ -187,7 +191,7 @@ def singleCutadapt(barcodestr, outputfile, remainfa, threadnum):
                 + [tempout]
                 + [remainfa]
             )
-            result4out = subprocess.run(' '.join(outputcommand), shell=True, text=True, capture_output=True, check=True)
+            result4out = subprocess.run(outputcommand, text=True, capture_output=True, check=True)
             logging.info("\n%s", result4out.stdout)
             linkfqs.append(tempout)
         else:
@@ -653,7 +657,8 @@ def demultiplexing(
     outputfolder, 
     limitOutSAMoneReadBytes4barcodeMapping, 
     barcodeposition='NA', 
-    barcodelengthrange='NA'):
+    barcodelengthrange='NA',
+    barcode_rescue='star', barcode_lengths=None):
 
     """
     Perform demultiplexing of spatial transcriptomics sequencing data.
@@ -706,6 +711,14 @@ def demultiplexing(
     threadnum = str(threadnum)
 
     
+    if barcode_rescue not in ("star", "linker-aware"):
+        raise ValueError("Unknown barcode rescue method")
+    if barcode_rescue == "linker-aware":
+        from .barcode_rescue import ConditionalRescue
+        rescue = ConditionalRescue(StructureBarcode, barcode_file, barcodeposition,
+                                   barcodelengthrange, int(threadnum), barcode_lengths,
+                                   umi_structure=StructureUMI)
+
     if PrimerStructure != "NA":
         prefixread1 = PrimerStructure.split('_', 1)[0]
         suffixread1 = PrimerStructure.rsplit('_', 1)[-1]
@@ -725,6 +738,15 @@ def demultiplexing(
     logging.info("cutadapt for barcode log:\n")
     singleCutadapt(StructureBarcode,index_fq,CleanFq1,threadnum)
 
+
+    if barcode_rescue == "linker-aware":
+        rescue.run(CleanFq1, index_fq, CleanFq2, UMI_fq, CombineFq, temps_path)
+        os.remove(index_fq)
+        os.remove(UMI_fq)
+        if PrimerStructure != "NA":
+            os.remove(CleanFq2)
+        logging.info("demultiplexing step ends")
+        return
 
     barcode_dict = {}
     with open(barcode_file, 'r') as barcodes_in, open(barcode_db_fa, 'w') as barcode_db_file:
