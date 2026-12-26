@@ -35,7 +35,11 @@ def main():
         "--json_file_path", required=False, help="json file for the input"
     )
     parser.add_argument("--R1", '--barcode_read', dest='R1', help="fastq files including barcode information")
-    parser.add_argument("--R2", '--transcript_read', dest='R2', help="fastq files containing input RNA")
+    parser.add_argument("--R2", "--transcript_read", "--genomic-read", dest="R2",
+                        help="RNA read or full genomic mate for ATAC")
+    parser.add_argument("--atac", action="store_true", default=None,
+                        help="Use paired spatial ATAC reads and minimap2 (default steps 1+2)")
+    parser.add_argument("--genome-fasta", help="Reference FASTA for ATAC genome mapping")
     parser.add_argument("--barcode_file", help="files including spatial barcodes")
     parser.add_argument("--outputfolder", help="output folder")
     parser.add_argument("--starref", help="STAR referebce folder")
@@ -83,7 +87,7 @@ def main():
     )
     parser.add_argument(
         "--ReadLayout",
-        default="singleend",
+        choices=("singleend", "pairedend"),
         help="which Read Layout, singleend or pairedend",
     )
     parser.add_argument("--limitOutSAMoneReadBytes4barcodeMapping", help="limitOutSAMoneReadBytes for barcode mapping")
@@ -94,6 +98,8 @@ def main():
     workflow = args.workflow
 
     if workflow == "old":
+        if args.atac:
+            parser.error("--atac requires the new workflow")
         if args.barcode_rescue == "linker-aware":
             parser.error("Conditional barcode rescue requires the new workflow")
         from .olddriver import run_old_pipeline

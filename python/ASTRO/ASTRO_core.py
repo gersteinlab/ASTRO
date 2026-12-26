@@ -70,7 +70,7 @@ def ASTRO(**kwargs):
 
     This function orchestrates the complete ASTRO workflow including:
     1. Demultiplexing: Adapter trimming, UMI, and barcode splitting
-    2. Genome Mapping: STAR alignment and duplicate removal
+    2. Genome Mapping: STAR for RNA or minimap2 for ATAC, followed by duplicate removal
     3. Feature Counting: Gene expression quantification from GTF annotations
     4. Feature Filtering: Quality control and filtering of genes/barcodes
 
@@ -107,20 +107,23 @@ def ASTRO(**kwargs):
 
     args = kwargs
 
-    json_file_path = args["json_file_path"] or args["json_file_path1"]
+    json_file_path = args.get("json_file_path") or args.get("json_file_path1")
     if json_file_path:
         with open(json_file_path, "r") as file:
             data = json.load(file)
     else:
         data = {}
 
-    
-    
+    # Early paired ATAC JSON files used R1 for the genomic mate.
+    if (args.get("atac") or data.get("atac")) and "PrimerStructure1" in data:
+        data["PrimerStructure"] = data.pop("PrimerStructure1")
+        data["R1"], data["R2"] = data.get("R2"), data.get("R1")
+
     for k, v in data.items():
         if args.get(k) is None:
             args[k] = v
 
-    WHITELIST = {'barcode_lengths', 'barcode_rescue', 'options', 'threadnum', 'barcodemode', 'R1', 'R2', 'PrimerStructure', 'StructureUMI', 'StructureBarcode', 'filterlogratio', 'starref', 'barcode_read', 'transcript_read', 'qualityfilter', 'workflow', 'addlowqreads', 'barcode_file', 'json_file_path', 'json_file_path1',
+    WHITELIST = {'atac', 'genome_fasta', 'barcode_lengths', 'barcode_rescue', 'options', 'threadnum', 'barcodemode', 'R1', 'R2', 'PrimerStructure', 'StructureUMI', 'StructureBarcode', 'filterlogratio', 'starref', 'barcode_read', 'transcript_read', 'qualityfilter', 'workflow', 'addlowqreads', 'barcode_file', 'json_file_path', 'json_file_path1',
     'gtffile', 'steps','outputfolder', 'STARparamfile4genome','genes2check', 'barcode_threshold', 'barcodelength', 'barcodeposition', 'barcodelengthrange', 'ReadLayout', 'limitOutSAMoneReadBytes4barcodeMapping',  'not_organize_result', 'manually_set_barcode_details'}
     invalid_keys = set(args.keys()) - WHITELIST
     if invalid_keys:
@@ -128,8 +131,16 @@ def ASTRO(**kwargs):
 
     args['options'] = args.get('options') or data.get('options') or ""
     args['threadnum'] = args.get('threadnum') or data.get('threadnum') or 16
-    args['steps'] = args.get('steps') or data.get('steps') or 7
-    args['steps'] = int(args['steps'])
+    atac = args.get("atac", False)
+    args["steps"] = int(args["steps"]) if args.get("steps") is not None else (3 if atac else 7)
+    if atac:
+        if args["steps"] not in (1, 2, 3):
+            sys.exit("ATAC supports --steps 1, 2 or 3. Feature counting is RNA only.")
+        if args.get("ReadLayout") == "singleend" or args.get("barcodemode") == "singlecell":
+            sys.exit("ATAC requires pairedend spatial reads")
+        args["ReadLayout"] = "pairedend"
+        if args["steps"] & 2 and not os.path.isfile(args.get("genome_fasta") or ""):
+            sys.exit("ATAC step 2 requires an existing --genome-fasta")
     args["outputfolder"] = (
         args.get("outputfolder")
         or data.get("outputfolder")
@@ -178,9 +189,9 @@ def ASTRO(**kwargs):
         if args.get('transcript_read'):
             args['R2'] = args.pop('transcript_read')
         
-        if not args["R1"]:
+        if not args.get("R1"):
             sys.exit("R1 is not specified in both parser and json")
-        if not args["R2"]:
+        if not args.get("R2"):
             sys.exit("R2 is not specified in both parser and json")
         
         args["PrimerStructure"] = (
@@ -190,7 +201,7 @@ def ASTRO(**kwargs):
         args["StructureUMI"] = (
             args.get("StructureUMI")
             or data.get("StructureUMI")
-            or sys.exit("StructureUMI is not specified in both parser and json")
+            or ("NA" if atac else sys.exit("StructureUMI is not specified in both parser and json"))
         )
         args["StructureBarcode"] = (
             args.get("StructureBarcode")
@@ -204,7 +215,7 @@ def ASTRO(**kwargs):
             if args.get('barcode_lengths') and list(args['barcode_lengths']) != lengths:
                 sys.exit("barcode_lengths conflicts with StructureBarcode")
             args['barcode_lengths'] = lengths
-        if not args['manually_set_barcode_details']:
+        if not atac and not args['manually_set_barcode_details']:
             args['StructureBarcode'], args['barcodeposition'], args['barcodelengthrange']  =  auto_set_barcodes(args['StructureBarcode'])
 
         if args['barcodemode'] == "singlecell":
@@ -294,7 +305,13 @@ def ASTRO(**kwargs):
                 )
             args["barcode_file"] = bcfile
 
-    if args["steps"] & 2:
+    if atac and args["steps"] & 2:
+        from .genomemapping import map_atac
+        map_atac(args["genome_fasta"], args["outputfolder"], int(args["threadnum"]))
+        if args["steps"] == 3 and not args["not_organize_result"]:
+            for filename in ("combine1.fq", "combine2.fq"):
+                os.remove(os.path.join(args["outputfolder"], filename))
+    elif args["steps"] & 2:
         args["starref"] = (
             args.get("starref")
             or data.get("starref")
@@ -402,7 +419,7 @@ def ASTRO(**kwargs):
                         args['outputfolder']
                     )
                     
-    if not args['not_organize_result']:
+    if not atac and not args['not_organize_result']:
         interimfolder = os.path.join(args['outputfolder'], "interim/")
         os.makedirs(interimfolder, exist_ok=True)
         import gzip
